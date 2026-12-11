@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Runtime settings for FastAPI, OpenAI, ChromaDB, and MySQL."""
+    """Runtime settings for FastAPI, Gemini/OpenAI, ChromaDB, and MySQL."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -13,7 +13,15 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # OpenAI
+    # Provider: "auto" (uses Gemini if GEMINI_API_KEY is set, else OpenAI), "gemini", or "openai"
+    llm_provider: str = "auto"
+
+    # Gemini API
+    gemini_api_key: str = ""
+    gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_embedding_model: str = "gemini-embedding-001"
+
+    # OpenAI API (optional fallback)
     openai_api_key: str = ""
     openai_chat_model: str = "gpt-4o-mini"
     openai_embedding_model: str = "text-embedding-3-small"
