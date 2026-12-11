@@ -1,4 +1,4 @@
-"""Core RAG pipeline: document parsing, chunking, OpenAI embeddings, ChromaDB retrieval, and generation."""
+"""Core RAG pipeline supporting both Gemini API and OpenAI API with ChromaDB retrieval."""
 
 from dataclasses import dataclass
 import io
@@ -7,7 +7,6 @@ import re
 from typing import Any
 
 import chromadb
-from openai import OpenAI
 from pypdf import PdfReader
 
 from backend.config import get_settings
@@ -61,7 +60,6 @@ def chunk_text(text: str, chunk_size: int = 800, chunk_overlap: int = 150) -> li
     while start < text_len:
         end = min(start + chunk_size, text_len)
         if end < text_len:
-            # Prefer breaking on a paragraph, newline, or sentence boundary
             for sep in ("\n\n", "\n", ". ", "? ", "! ", " "):
                 split_pos = cleaned.rfind(sep, start + chunk_size // 2, end)
                 if split_pos != -1:
@@ -99,32 +97,63 @@ def build_chunks_from_file(
 
 
 class RAGService:
-    """Manages ChromaDB vector storage and OpenAI embedding/chat calls."""
+    """Manages ChromaDB vector storage and Gemini or OpenAI embedding/chat calls."""
 
-    def __init__(self, api_key: str | None = None) -> None:
+    def __init__(self) -> None:
         self.settings = get_settings()
-        resolved_key = api_key or os.getenv("OPENAI_API_KEY") or self.settings.openai_api_key
-        if not resolved_key:
-            raise ValueError(
-                "OPENAI_API_KEY is missing. Set it in your .env file or Streamlit secrets."
-            )
+        gemini_key = os.getenv("GEMINI_API_KEY") or self.settings.gemini_api_key
+        openai_key = os.getenv("OPENAI_API_KEY") or self.settings.openai_api_key
+        provider = (os.getenv("LLM_PROVIDER") or self.settings.llm_provider).strip().lower()
 
-        self.client = OpenAI(api_key=resolved_key)
+        if provider == "auto":
+            provider = "gemini" if gemini_key else "openai"
+
+        self.provider = provider
+        self.gemini_client = None
+        self.openai_client = None
+
+        if self.provider == "gemini":
+            if not gemini_key:
+                raise ValueError("GEMINI_API_KEY is missing. Add it in Streamlit Secrets or .env.")
+            from google import genai
+            self.gemini_client = genai.Client(api_key=gemini_key)
+        elif self.provider == "openai":
+            if not openai_key:
+                raise ValueError("OPENAI_API_KEY is missing. Add it in Streamlit Secrets or .env.")
+            from openai import OpenAI
+            self.openai_client = OpenAI(api_key=openai_key)
+        else:
+            raise ValueError(f"Unsupported LLM_PROVIDER '{self.provider}'. Use 'gemini' or 'openai'.")
+
         os.makedirs(self.settings.chroma_persist_dir, exist_ok=True)
         self.chroma_client = chromadb.PersistentClient(path=self.settings.chroma_persist_dir)
+        # Keep separate collections per provider so embedding dimensions never collide
+        collection_name = f"{self.settings.chroma_collection}_{self.provider}"
         self.collection = self.chroma_client.get_or_create_collection(
-            name=self.settings.chroma_collection,
+            name=collection_name,
             metadata={"hnsw:space": "cosine"},
         )
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        """Generate OpenAI embeddings for a batch of texts."""
+        """Generate embeddings using Gemini or OpenAI."""
         if not texts:
             return []
-        response = self.client.embeddings.create(
-            model=self.settings.openai_embedding_model,
-            input=texts,
-        )
+
+        if self.provider == "gemini":
+            model_name = os.getenv("GEMINI_EMBEDDING_MODEL") or self.settings.gemini_embedding_model
+            vectors: list[list[float]] = []
+            # Batch up to 50 chunks per request
+            for i in range(0, len(texts), 50):
+                batch = texts[i : i + 50]
+                res = self.gemini_client.models.embed_content(
+                    model=model_name,
+                    contents=batch,
+                )
+                vectors.extend([list(emb.values) for emb in res.embeddings])
+            return vectors
+
+        model_name = os.getenv("OPENAI_EMBEDDING_MODEL") or self.settings.openai_embedding_model
+        response = self.openai_client.embeddings.create(model=model_name, input=texts)
         return [item.embedding for item in response.data]
 
     def index_document(self, doc_id: str, filename: str, file_bytes: bytes) -> int:
@@ -183,10 +212,7 @@ class RAGService:
 
         where_filter: dict[str, Any] | None = None
         if doc_ids:
-            if len(doc_ids) == 1:
-                where_filter = {"doc_id": doc_ids[0]}
-            else:
-                where_filter = {"doc_id": {"$in": doc_ids}}
+            where_filter = {"doc_id": doc_ids[0]} if len(doc_ids) == 1 else {"doc_id": {"$in": doc_ids}}
 
         results = self.collection.query(
             query_embeddings=[query_embedding],
@@ -221,7 +247,7 @@ class RAGService:
         sources: list[dict[str, Any]],
         history: list[dict[str, str]] | None = None,
     ) -> str:
-        """Generate a grounded response using OpenAI Chat Completions."""
+        """Generate a grounded response using Gemini or OpenAI."""
         if not sources:
             return (
                 "I couldn't find any indexed documents to search yet. "
@@ -233,28 +259,45 @@ class RAGService:
             page_str = f", Page {src['page']}" if src.get("page") else ""
             header = f"[{src['filename']}, Chunk {src['chunk_index']}{page_str}]"
             context_blocks.append(f"{header}\n{src['excerpt']}")
-
         context_text = "\n\n---\n\n".join(context_blocks)
 
+        user_prompt = f"Retrieved Document Context:\n{context_text}\n\nQuestion: {question}"
+
+        if self.provider == "gemini":
+            from google.genai import types
+
+            model_name = os.getenv("GEMINI_CHAT_MODEL") or self.settings.gemini_chat_model
+            history_lines = []
+            if history:
+                for msg in history[-6:]:
+                    if msg.get("role") in {"user", "assistant"}:
+                        role_label = "User" if msg["role"] == "user" else "Assistant"
+                        history_lines.append(f"{role_label}: {msg['content']}")
+            full_prompt = (
+                "Conversation History:\n" + "\n".join(history_lines) + "\n\n" + user_prompt
+                if history_lines
+                else user_prompt
+            )
+            response = self.gemini_client.models.generate_content(
+                model=model_name,
+                contents=full_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.2,
+                ),
+            )
+            return (response.text or "").strip()
+
+        model_name = os.getenv("OPENAI_CHAT_MODEL") or self.settings.openai_chat_model
         messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         if history:
-            # Include up to the last 6 messages for conversational continuity
             for msg in history[-6:]:
                 if msg.get("role") in {"user", "assistant"}:
                     messages.append({"role": msg["role"], "content": msg["content"]})
+        messages.append({"role": "user", "content": user_prompt})
 
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    f"Retrieved Document Context:\n{context_text}\n\n"
-                    f"Question: {question}"
-                ),
-            }
-        )
-
-        completion = self.client.chat.completions.create(
-            model=self.settings.openai_chat_model,
+        completion = self.openai_client.chat.completions.create(
+            model=model_name,
             messages=messages,
             temperature=0.2,
         )
