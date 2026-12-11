@@ -272,21 +272,21 @@ with st.sidebar:
         accept_multiple_files=True,
     )
     if uploaded_files and st.button("Index Uploaded Files", use_container_width=True, type="primary"):
-    indexed_any = False
-    for uf in uploaded_files:
-        with st.spinner(f"Indexing {uf.name}..."):
-            try:
-                result = upload_document(
-                    filename=uf.name,
-                    content_type=uf.type or "application/octet-stream",
-                    file_bytes=uf.getvalue(),
-                )
-                st.success(f"Indexed {result['filename']} ({result['chunk_count']} chunks)")
-                indexed_any = True
-            except Exception as exc:
-                st.error(f"Failed to index {uf.name}: {exc}")
-    if indexed_any:
-        st.rerun()
+        indexed_any = False
+        for uf in uploaded_files:
+            with st.spinner(f"Indexing {uf.name}..."):
+                try:
+                    result = upload_document(
+                        filename=uf.name,
+                        content_type=uf.type or "application/octet-stream",
+                        file_bytes=uf.getvalue(),
+                    )
+                    st.success(f"Indexed {result['filename']} ({result['chunk_count']} chunks)")
+                    indexed_any = True
+                except Exception as exc:
+                    st.error(f"Failed to index {uf.name}: {exc}")
+        if indexed_any:
+            st.rerun()
 
     # --- Indexed Documents Section ---
     st.subheader("2. Knowledge Base")
