@@ -24,6 +24,10 @@ import streamlit as st
 def _sync_streamlit_secrets() -> None:
     try:
         for key in (
+            "LLM_PROVIDER",
+            "GEMINI_API_KEY",
+            "GEMINI_CHAT_MODEL",
+            "GEMINI_EMBEDDING_MODEL",
             "OPENAI_API_KEY",
             "OPENAI_CHAT_MODEL",
             "OPENAI_EMBEDDING_MODEL",
